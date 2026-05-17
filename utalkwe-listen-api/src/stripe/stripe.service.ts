@@ -1,290 +1,168 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { SupabaseClient } from '@supabase/supabase-js';
+import Stripe from 'stripe';
+import type { SubscriptionTier } from '../callers/callers.types';
 import { SUPABASE_CLIENT } from '../supabase/supabase.module';
-import type {
-  AccessCheckResult,
-  Caller,
-  CallerContext,
-  CallerUpdate,
-  CallSession,
-  SessionUpdate,
-  SubscriptionTier,
-} from './callers.types';
+import type { PriceToTierMap } from './stripe.types';
  
 @Injectable()
-export class CallersService {
-  private readonly logger = new Logger(CallersService.name);
+export class StripeService {
+  private readonly logger = new Logger(StripeService.name);
+  readonly stripe: Stripe;
+  private readonly webhookSecret: string;
+  private readonly priceToTier: PriceToTierMap;
  
   constructor(
     @Inject(SUPABASE_CLIENT) private readonly supabase: SupabaseClient,
     private readonly config: ConfigService,
-  ) {}
- 
-  // ─── Phone normalization & masking ───────────────────────────────────────────
- 
-  normalizePhone(phone: string): string {
-    const digits = phone.replace(/\D/g, '');
-    if (digits.length === 10) return `+1${digits}`;
-    if (digits.length === 11 && digits.startsWith('1')) return `+${digits}`;
-    if (phone.startsWith('+')) return phone;
-    return `+${digits}`;
+  ) {
+    this.stripe = new Stripe(config.getOrThrow<string>('STRIPE_SECRET_KEY'));
+    this.webhookSecret = config.getOrThrow<string>('STRIPE_WEBHOOK_SECRET');
+    this.priceToTier = {
+      [config.getOrThrow<string>('STRIPE_PRICE_PER_MINUTE')]: 'per_minute',
+      [config.getOrThrow<string>('STRIPE_PRICE_UNLIMITED')]: 'unlimited',
+    };
   }
  
-  maskPhone(phone: string): string {
-    if (phone.length < 7) return '***';
-    return `${phone.slice(0, 3)}***${phone.slice(-4)}`;
+  constructEvent(rawBody: Buffer, signature: string): Stripe.Event {
+    return this.stripe.webhooks.constructEvent(rawBody, signature, this.webhookSecret);
   }
  
-  // ─── Caller CRUD ────────────────────────────────────────────────────────────
- 
-  async findById(id: string): Promise<Caller | null> {
-    const { data, error } = await this.supabase
-      .from('callers')
-      .select('*')
-      .eq('id', id)
-      .single();
- 
-    if (error?.code === 'PGRST116') return null;
-    if (error) throw error;
-    return data as Caller;
-  }
- 
-  async findAffirmationOptedIn(): Promise<Caller[]> {
-    const { data, error } = await this.supabase
-      .from('callers')
-      .select('*')
-      .eq('daily_affirmation_opt_in', true);
- 
-    if (error) throw error;
-    return (data ?? []) as Caller[];
-  }
- 
-  async findByPhone(phone: string): Promise<Caller | null> {
-    const normalized = this.normalizePhone(phone);
-    const { data, error } = await this.supabase
-      .from('callers')
-      .select('*')
-      .eq('phone', normalized)
-      .single();
- 
-    if (error?.code === 'PGRST116') return null;
-    if (error) throw error;
-    return data as Caller;
-  }
- 
-  async createCaller(phone: string): Promise<Caller> {
-    const normalized = this.normalizePhone(phone);
-    const { data, error } = await this.supabase
-      .from('callers')
-      .insert({ phone: normalized })
-      .select()
-      .single();
- 
-    if (error) throw error;
-    this.logger.log(`New caller created: ${this.maskPhone(phone)}`);
-    return data as Caller;
-  }
- 
-  async updateCaller(id: string, updates: CallerUpdate): Promise<Caller> {
-    const { data, error } = await this.supabase
-      .from('callers')
-      .update(updates)
-      .eq('id', id)
-      .select()
-      .single();
- 
-    if (error) throw error;
-    return data as Caller;
-  }
- 
-  async incrementCallCount(callerId: string): Promise<void> {
-    const { error } = await this.supabase.rpc('increment_call_count', {
-      caller_id_input: callerId,
-    });
- 
-    if (error) {
-      const { data: caller, error: fetchErr } = await this.supabase
-        .from('callers')
-        .select('call_count')
-        .eq('id', callerId)
-        .single();
- 
-      if (fetchErr) throw fetchErr;
- 
-      const { error: updateErr } = await this.supabase
-        .from('callers')
-        .update({ call_count: (caller as { call_count: number }).call_count + 1 })
-        .eq('id', callerId);
- 
-      if (updateErr) throw updateErr;
+  async handleEvent(event: Stripe.Event): Promise<void> {
+    switch (event.type) {
+      case 'checkout.session.completed':
+        await this.onCheckoutCompleted(event.data.object);
+        break;
+      case 'customer.subscription.updated':
+        await this.onSubscriptionUpdated(event.data.object);
+        break;
+      case 'customer.subscription.deleted':
+        await this.onSubscriptionDeleted(event.data.object);
+        break;
+      case 'invoice.payment_failed':
+        await this.onPaymentFailed(event.data.object);
+        break;
+      default:
+        this.logger.debug(`Unhandled Stripe event: ${event.type}`);
     }
   }
  
-  // ─── Session CRUD ───────────────────────────────────────────────────────────
+  // ─── checkout.session.completed ─────────────────────────────────────────────
  
-  async createSession(callerId: string, vapiCallId: string): Promise<CallSession> {
-    const { data, error } = await this.supabase
-      .from('call_sessions')
-      .insert({ caller_id: callerId, vapi_call_id: vapiCallId })
-      .select()
-      .single();
+  private async onCheckoutCompleted(session: Stripe.Checkout.Session): Promise<void> {
+    const callerId = session.client_reference_id;
+    const stripeCustomerId = this.resolveId(session.customer);
+    const stripeSubscriptionId = this.resolveId(session.subscription);
  
-    if (error) throw error;
-    return data as CallSession;
+    if (!callerId || !stripeCustomerId || !stripeSubscriptionId) {
+      this.logger.warn('checkout.session.completed missing required fields', {
+        callerId,
+        stripeCustomerId,
+        stripeSubscriptionId,
+      });
+      return;
+    }
+ 
+    const subscription = await this.stripe.subscriptions.retrieve(stripeSubscriptionId);
+    const tier = this.tierFromSubscription(subscription);
+ 
+    const { error: callerErr } = await this.supabase
+      .from('callers')
+      .update({ subscription_tier: tier, stripe_customer_id: stripeCustomerId })
+      .eq('id', callerId);
+    if (callerErr) this.logger.error('Failed to update caller tier', callerErr);
+ 
+    const { error: subErr } = await this.supabase.from('subscriptions').upsert(
+      {
+        caller_id: callerId,
+        stripe_subscription_id: stripeSubscriptionId,
+        stripe_customer_id: stripeCustomerId,
+        tier,
+        status: subscription.status,
+        current_period_end: new Date(subscription.current_period_end * 1000).toISOString(),
+      },
+      { onConflict: 'stripe_subscription_id' },
+    );
+    if (subErr) this.logger.error('Failed to upsert subscription record', subErr);
+ 
+    this.logger.log(`Checkout complete: caller ${callerId} → tier ${tier}`);
   }
  
-  async updateSession(vapiCallId: string, updates: SessionUpdate): Promise<void> {
+  // ─── customer.subscription.updated ──────────────────────────────────────────
+ 
+  private async onSubscriptionUpdated(subscription: Stripe.Subscription): Promise<void> {
+    const stripeCustomerId = this.resolveId(subscription.customer);
+    const tier = this.tierFromSubscription(subscription);
+    const currentPeriodEnd = new Date(subscription.current_period_end * 1000).toISOString();
+ 
+    const { error: subErr } = await this.supabase
+      .from('subscriptions')
+      .update({ status: subscription.status, tier, current_period_end: currentPeriodEnd })
+      .eq('stripe_subscription_id', subscription.id);
+    if (subErr) this.logger.error('Failed to update subscription record', subErr);
+ 
+    if (stripeCustomerId) {
+      const { error: callerErr } = await this.supabase
+        .from('callers')
+        .update({ subscription_tier: tier })
+        .eq('stripe_customer_id', stripeCustomerId);
+      if (callerErr) this.logger.error('Failed to update caller tier on subscription update', callerErr);
+    }
+ 
+    this.logger.log(`Subscription updated: ${subscription.id} → ${tier} (${subscription.status})`);
+  }
+ 
+  // ─── customer.subscription.deleted ──────────────────────────────────────────
+ 
+  private async onSubscriptionDeleted(subscription: Stripe.Subscription): Promise<void> {
+    const stripeCustomerId = this.resolveId(subscription.customer);
+ 
+    const { error: subErr } = await this.supabase
+      .from('subscriptions')
+      .update({ status: 'canceled' })
+      .eq('stripe_subscription_id', subscription.id);
+    if (subErr) this.logger.error('Failed to cancel subscription record', subErr);
+ 
+    if (stripeCustomerId) {
+      const { error: callerErr } = await this.supabase
+        .from('callers')
+        .update({ subscription_tier: 'free' })
+        .eq('stripe_customer_id', stripeCustomerId);
+      if (callerErr) this.logger.error('Failed to revert caller to free', callerErr);
+    }
+ 
+    this.logger.log(`Subscription canceled: ${subscription.id} — caller reverted to free`);
+  }
+ 
+  // ─── invoice.payment_failed ──────────────────────────────────────────────────
+ 
+  private async onPaymentFailed(invoice: Stripe.Invoice): Promise<void> {
+    const stripeSubscriptionId = this.resolveId(invoice.subscription);
+    if (!stripeSubscriptionId) return;
+ 
     const { error } = await this.supabase
-      .from('call_sessions')
-      .update(updates)
-      .eq('vapi_call_id', vapiCallId);
+      .from('subscriptions')
+      .update({ status: 'past_due' })
+      .eq('stripe_subscription_id', stripeSubscriptionId);
+    if (error) this.logger.error('Failed to mark subscription past_due', error);
  
-    if (error) throw error;
+    this.logger.warn(`Payment failed — subscription ${stripeSubscriptionId} marked past_due`);
   }
  
-  async getSessionByVapiCallId(vapiCallId: string): Promise<CallSession | null> {
-    const { data, error } = await this.supabase
-      .from('call_sessions')
-      .select('*')
-      .eq('vapi_call_id', vapiCallId)
-      .single();
+  // ─── Helpers ─────────────────────────────────────────────────────────────────
  
-    if (error?.code === 'PGRST116') return null;
-    if (error) throw error;
-    return data as CallSession;
-  }
- 
-  async getRecentSessions(callerId: string, limit: number): Promise<CallSession[]> {
-    const { data, error } = await this.supabase
-      .from('call_sessions')
-      .select('*')
-      .eq('caller_id', callerId)
-      .not('ended_at', 'is', null)
-      .order('started_at', { ascending: false })
-      .limit(limit);
- 
-    if (error) throw error;
-    return (data ?? []) as CallSession[];
-  }
- 
-  // ─── Context building ───────────────────────────────────────────────────────
- 
-  async getOrCreateCallerContext(phone: string): Promise<CallerContext> {
-    const normalized = this.normalizePhone(phone);
-    this.logger.log(`getOrCreateCallerContext: raw=${phone} normalized=${normalized}`);
- 
-    const existing = await this.findByPhone(normalized);
-    const isFirstCall = existing === null;
-    const caller: Caller = isFirstCall ? await this.createCaller(normalized) : existing;
- 
-    this.logger.log(
-      `Caller ${isFirstCall ? 'CREATED' : 'FOUND'}: id=${caller.id} name=${caller.name ?? 'NONE'} callCount=${caller.call_count}`,
-    );
- 
-    const recentSessions = isFirstCall
-      ? []
-      : await this.getRecentSessions(caller.id, 3);
- 
-    return { caller, recentSessions, isFirstCall };
-  }
- 
-  buildSystemPromptContext(ctx: CallerContext): string {
-    const { caller, recentSessions, isFirstCall } = ctx;
-    const lastSession = recentSessions[0];
- 
-    const lines: string[] = [
-      'CALLER PROFILE:',
-      `- Phone: ${this.maskPhone(caller.phone)}`,
-      `- Name: ${caller.name ?? 'not provided'}`,
-      `- Guidance preference: ${caller.guidance_type ?? 'not set'}`,
-      `- Subscription: ${caller.subscription_tier}`,
-      `- Daily affirmations: ${caller.daily_affirmation_opt_in ? 'opted in' : 'not enrolled'}`,
-      `- Total calls: ${caller.call_count}`,
-    ];
- 
-    if (!isFirstCall && lastSession) {
-      lines.push(
-        '',
-        'RETURNING CALLER — You have spoken with this person before. USE this context:',
-        `- Last issue: ${lastSession.issue_summary ?? 'not recorded'}`,
-        `- Last session: ${(lastSession.full_summary ?? '').slice(0, 200)}`,
-        `- Sessions on file: ${recentSessions.length}`,
-      );
- 
-      if (recentSessions.length > 1) {
-        const topics = recentSessions
-          .map(s => s.issue_summary)
-          .filter(Boolean)
-          .slice(0, 3);
-        if (topics.length > 0) {
-          lines.push(`- Recent topics: ${topics.join('; ')}`);
-        }
-      }
- 
-      lines.push(
-        '',
-        'IMPORTANT: You know this caller. Greet them warmly by name. Reference their previous conversations.',
-        'Do NOT ask their name again. Do NOT introduce yourself as if this is their first time.',
-      );
+  private tierFromSubscription(subscription: Stripe.Subscription): SubscriptionTier {
+    const priceId = subscription.items.data[0]?.price.id;
+    if (priceId) {
+      const tier = this.priceToTier[priceId];
+      if (tier) return tier;
     }
- 
-    return lines.join('\n');
+    return 'per_minute';
   }
  
-  // ─── Access control ─────────────────────────────────────────────────────────
- 
-  async canAccessCall(callerId: string): Promise<AccessCheckResult> {
-    const { data: caller, error } = await this.supabase
-      .from('callers')
-      .select('subscription_tier')
-      .eq('id', callerId)
-      .single();
- 
-    if (error) throw error;
- 
-    const tier = (caller as { subscription_tier: string }).subscription_tier as SubscriptionTier;
- 
-    // Unlimited subscribers always get access
-    if (tier === 'unlimited') {
-      return { allowed: true, tier };
-    }
- 
-    // Per-minute subscribers always get access (billed per use via Stripe)
-    if (tier === 'per_minute') {
-      return { allowed: true, tier };
-    }
- 
-    // Free tier: check minutes used this month
-    const startOfMonth = new Date();
-    startOfMonth.setDate(1);
-    startOfMonth.setHours(0, 0, 0, 0);
- 
-    const { data: sessions, error: sessErr } = await this.supabase
-      .from('call_sessions')
-      .select('duration_seconds')
-      .eq('caller_id', callerId)
-      .gte('started_at', startOfMonth.toISOString())
-      .not('ended_at', 'is', null);
- 
-    if (sessErr) throw sessErr;
- 
-    const totalMinutes = (sessions ?? []).reduce(
-      (sum: number, s: { duration_seconds: number | null }) =>
-        sum + Math.ceil((s.duration_seconds ?? 0) / 60),
-      0,
-    );
- 
-    const freeMinuteLimit = Number.parseInt(
-      this.config.get<string>('FREE_CALL_MAX_MINUTES') ?? '10',
-      10,
-    );
- 
-    if (totalMinutes >= freeMinuteLimit) {
-      return { allowed: false, tier: 'free', reason: 'free_minutes_exhausted' };
-    }
- 
-    return { allowed: true, tier: 'free' };
+  private resolveId(obj: string | { id: string } | null | undefined): string | null {
+    if (!obj) return null;
+    return typeof obj === 'string' ? obj : obj.id;
   }
 }
- 
