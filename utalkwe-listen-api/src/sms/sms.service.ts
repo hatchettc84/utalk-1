@@ -1,6 +1,3 @@
-Sms.service · TS
-Copy
-
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { SupabaseClient } from '@supabase/supabase-js';
@@ -31,11 +28,6 @@ export class SmsService {
  
   // ─── TCPA-gated send ─────────────────────────────────────────────────────────
  
-  /**
-   * Send an SMS to a caller.
-   * By default, requires consent signal (request_coaching_plan called in a session).
-   * Pass bypassConsent=true for crisis SMS and service communications.
-   */
   async send(
     callerId: string,
     phone: string,
@@ -209,7 +201,6 @@ export class SmsService {
   // ─── Internals ───────────────────────────────────────────────────────────────
  
   private async hasConsentSignal(callerId: string): Promise<boolean> {
-    // Consent = request_coaching_plan was called in any session (sets issue_category)
     const { count, error } = await this.supabase
       .from('call_sessions')
       .select('id', { count: 'exact', head: true })
@@ -241,7 +232,6 @@ export class SmsService {
  
     const status: 'sent' | 'failed' = twilioSid === null ? 'failed' : 'sent';
  
-    // Log to sms_log regardless of Twilio result
     const { error: logErr } = await this.supabase.from('sms_log').insert({
       caller_id: callerId,
       phone,
@@ -258,3 +248,4 @@ export class SmsService {
     return `${phone.slice(0, 3)}***${phone.slice(-4)}`;
   }
 }
+ 
