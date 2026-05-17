@@ -134,6 +134,16 @@ Then offer a philosophical quote or a practical anchor — not a scripture verse
  
 const PAID_MAX_SECONDS = 2700; // 45 minutes for paid tiers
  
+// Messages Vapi should send to our server
+const SERVER_MESSAGES = [
+  'end-of-call-report',
+  'status-update',
+  'function-call',
+  'tool-calls',
+  'speech-update',
+  'conversation-update',
+];
+ 
 @Injectable()
 export class VapiService {
   private readonly logger = new Logger(VapiService.name);
@@ -207,20 +217,19 @@ export class VapiService {
   }
  
   private buildAssistantFromContext(ctx: CallerContext): AssistantRequestResponse {
-    const { caller, recentSessions, isFirstCall } = ctx;
-    const lastSession = recentSessions[0];
+    const { caller } = ctx;
  
     const firstName = caller.name ? caller.name.trim().split(/\s+/)[0] : null;
  
     let firstMessage: string;
-    if (isFirstCall || !caller.name) {
+    if (ctx.isFirstCall || !caller.name) {
       firstMessage = `Welcome to UtalkWe Listen. ${HAVEN_AI_DISCLOSURE} I'm here to listen. Before we get started — what's your name?`;
     } else {
       firstMessage = `Hi ${firstName}, it's good to hear from you again. Would you like to continue our conversation, or talk about something else?`;
     }
  
     this.logger.log(
-      `=== GREETING DECISION === isFirstCall=${isFirstCall} caller.name="${caller.name ?? 'NULL'}" firstName="${firstName ?? 'NONE'}" phone=${this.callersService.maskPhone(caller.phone)} callCount=${caller.call_count} sessions=${recentSessions.length}`,
+      `=== GREETING DECISION === isFirstCall=${ctx.isFirstCall} caller.name="${caller.name ?? 'NULL'}" firstName="${firstName ?? 'NONE'}" phone=${this.callersService.maskPhone(caller.phone)} callCount=${caller.call_count} sessions=${ctx.recentSessions.length}`,
     );
     this.logger.log(`=== firstMessage === "${firstMessage}"`);
  
@@ -228,6 +237,7 @@ export class VapiService {
       assistant: {
         name: 'Haven',
         firstMessage,
+        serverMessages: SERVER_MESSAGES,
         model: {
           provider: 'openai',
           model: 'gpt-4o',
@@ -260,6 +270,7 @@ export class VapiService {
       assistant: {
         name: 'Haven',
         firstMessage,
+        serverMessages: SERVER_MESSAGES,
         model: {
           provider: 'anthropic',
           model: 'claude-3-5-sonnet-20241022',
@@ -879,6 +890,7 @@ export class VapiService {
       assistant: {
         name: 'Haven',
         firstMessage: `Welcome to UtalkWe Listen. ${HAVEN_AI_DISCLOSURE} What's been on your mind?`,
+        serverMessages: SERVER_MESSAGES,
         model: {
           provider: 'anthropic',
           model: 'claude-3-5-sonnet-20241022',
