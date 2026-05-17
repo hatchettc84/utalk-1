@@ -106,6 +106,7 @@ export interface AssistantConfig {
   voice: AssistantVoice;
   serverUrl?: string;
   server?: AssistantServerConfig;
+  serverMessages?: string[];
   maxDurationSeconds: number;
   silenceTimeoutSeconds: number;
   endCallMessage?: string;

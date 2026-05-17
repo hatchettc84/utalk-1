@@ -45,8 +45,8 @@ export interface AccessCheckResult {
   reason?: 'free_limit_reached' | 'free_minutes_exhausted';
 }
 
-export type CallerUpdate = Partial
-  Pick
+export type CallerUpdate = Partial<
+  Pick<
     Caller,
     | 'name'
     | 'guidance_type'
@@ -57,8 +57,8 @@ export type CallerUpdate = Partial
   >
 >;
 
-export type SessionUpdate = Partial
-  Pick
+export type SessionUpdate = Partial<
+  Pick<
     CallSession,
     | 'ended_at'
     | 'duration_seconds'
